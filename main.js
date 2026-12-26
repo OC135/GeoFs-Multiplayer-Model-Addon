@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GeoFS Multiplayer Model Changer
 // @namespace    https://github.com/OC135/geofs-multiplayer-model-changer
-// @version      1.7.0
-// @description  機体ID(機体の番号+アクセサリーの数字)に応じて、マルチプレイヤーモデルと増槽などのアクセサリーの表示を切り替える。ほかのプレイヤーを検索してchaseカメラで追尾する機能つき
+// @version      1.9.0
+// @description  機体ID(機体の番号+アクセサリーの数字)に応じて、マルチプレイヤーモデルと増槽などのアクセサリーの表示を切り替える。ほかのプレイヤーを検索してchaseカメラで追尾したり、その人の見た目を自分の画面だけで変えたりする機能つき
 // @match        https://geo-fs.com/geofs.php*
 // @match        https://*.geo-fs.com/geofs.php*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=geo-fs.com
@@ -31,6 +31,10 @@
      *                 { ノード名: { axis: 回転軸, closed: 閉じたときの角度(度) } }
      *                 axis と角度は、ノードの作りが同じ機体の aircraft.json の値を使う
      *  forceZup     : (任意) その aircraft.json の root に forceZup: true があれば true(gearDoors の軸の向きが変わる)
+     *  spinNodes    : (任意) 常に一定の速度で回すノード(ローターやプロペラ)
+     *                 [ { node: ノード名, axis: 回転軸, degPerSec: 1秒に回す角度(度) } ]
+     *                 axis は .glb の中でのノード自身の軸(X/Y/Z)。逆回りにするときは degPerSec をマイナスにする。
+     *                 4枚羽根なら1300くらいまで。それより速いと、コマ送りの都合で止まって見えたり逆に回って見えたりする
      *  hideNodes    : (任意) 常に隠すノード名(出しっぱなしに見える搭乗はしごなど)
      *  accessories  : アクセサリーの一覧。順番がIDの桁の順番になる
      *      あり/なしの2択        { name: "増槽", nodes: ["tankLeft", "tankRight"] }          0=なし 1=あり
@@ -82,6 +86,16 @@
                 { name: "増槽(主翼)", model: REPO + "multif15jf13_1.glb" },
                 { name: "増槽(胴体中央)", model: REPO + "multif15jf2_1.glb" },
             ],
+        },
+        {
+            prefix: "9212", name: "Mitsubishi UH-60JA",
+            model: REPO + "multiuh60ja_1.glb",   // 脚は固定式なので gearNodes はなし
+            spinNodes: [
+                { node: "topRotor", axis: "Y", degPerSec: 1080 },    // 上から見て反時計回り
+                { node: "tailRotor", axis: "Z", degPerSec: 1080 },   // 下側の羽根が前へ動く向き
+            ],
+            baseIds: [],
+            accessories: [],
         },
         // 機体を増やすときは、上と同じ形でここに足す(prefix は機体ごとに別の番号にする)
     ];
@@ -406,6 +420,31 @@
         gearState.models.push(model);
     }
 
+    /*  回転: 描画のたびに、経過時間から角度を決めて回す(コマ数が変わっても速さは一定)。
+     *  エンジンやポーズの状態には関係なく回り続ける
+     */
+    const spinning = new Set();
+
+    function startSpin(model, config) {
+        const nodes = (config.spinNodes || []).map((s) => ({ s, node: model.getNode(s.node) }));
+        nodes.filter((n) => !n.node).forEach((n) => warn("モデルに回転させるノードがありません:", config.name, "-", n.s.node));
+        const found = nodes.filter((n) => n.node);
+        if (found.length) spinning.add({ model, nodes: found });
+    }
+
+    function spinAll() {
+        const seconds = performance.now() / 1000;
+        for (const item of spinning) {
+            const inner = item.model._model;
+            if (item.model.destroyed || !inner || inner.isDestroyed()) { spinning.delete(item); continue; }
+            for (const { s, node } of item.nodes) {
+                const angle = (seconds * s.degPerSec % 360) * Math.PI / 180;
+                const rotation = Cesium.Matrix3["fromRotation" + s.axis](angle);
+                node.matrix = Cesium.Matrix4.multiplyByMatrix3(node.originalMatrix, rotation, new Cesium.Matrix4());
+            }
+        }
+    }
+
     function createModel(url, entry, gearState) {
         const model = new geofs.api.Model(url, {
             justLoad: true, shadows: window.SHADOWS_CAST, incrementallyLoadTextures: false,
@@ -415,6 +454,7 @@
         Promise.resolve(model.loadedPromise).then(() => model.getReadyPromise()).then(() => {
             if (model.destroyed) return;
             applyAccessories(model, entry);
+            startSpin(model, entry.model);
             if (gearState.visible !== undefined && entry.model.gearNodes) model.__mmcApplyGear(gearState.visible);
         }).catch((e) => warn("モデルの準備に失敗:", url, e));
         return model;
@@ -496,7 +536,14 @@
         multiplayer.User.prototype.update = function (update, fromMap) {
             if (update && update.co) this.__mmcCo = update.co;
             if (!fromMap) this.__mmcLive = received.total;
-            return origUserUpdate.apply(this, arguments);
+            if (!update) return origUserUpdate.apply(this, arguments);
+            this.__mmcAircraft = update.ac;
+            const look = looks.get(String(this.id));
+            // 操縦を共有している相手のIDを変えると自機まで変わるため、そのときは差し替えない
+            if (!look || this.isPeer) return origUserUpdate.apply(this, arguments);
+            // 塗装番号(lv)は元の機体のものなので渡さない
+            const changed = Object.assign({}, update, { ac: Number(makeId(look.model, look.digits)), st: Object.assign({}, update.st, { lv: undefined }) });
+            return origUserUpdate.call(this, changed, fromMap);
         };
 
         // 追尾中のプレイヤーは、自機から遠くても近距離用のモデルで表示する
@@ -506,6 +553,8 @@
             const far = lod > 1 || this.distance >= multiplayer.labelVisibilityRange;
             return chase.id !== null && String(this.id) === chase.id && far ? 1 : lod;
         };
+
+        geofs.api.viewer.scene.preRender.addEventListener(spinAll);
 
         const origCamera = geofs.camera.update;
         geofs.camera.update = function () {
@@ -596,6 +645,23 @@
     }
     const chase = { id: null, name: "", moveWith: false, last: null, onChange: () => {} };
 
+    /*  見た目の変更: プレイヤーのID -> { model, digits }。
+     *  受信したデータの機体IDを読み替えるだけなので、自分の画面でだけ変わる(相手やほかの人には影響しない)
+     */
+    const looks = new Map();
+
+    function setLook(user, look) {
+        const id = String(user.id);
+        if (look) looks.set(id, look); else looks.delete(id);
+        user.visibleGear = null;   // GeoFS 3.9 は機体が変わっても前の脚の状態を覚えているため、忘れさせる
+    }
+
+    // 相手が本当に乗っている機体の名前
+    function realAircraftName(user) {
+        const info = geofs.aircraftList[user.__mmcAircraft];
+        return (info && info.name) || user.aircraftName || "不明";
+    }
+
     const userName = (u) => u.callsign || (u.lastUpdate && u.lastUpdate.cs) || "(名前なし)";
     const isLive = (u) => !!u.__mmcLive && received.total - u.__mmcLive < LIVE_MS;
     // 画面に描かれている位置(補間済み)。モデルがまだなければ、最後に届いた位置
@@ -664,14 +730,42 @@
         const own = geofs.aircraft.instance.llaLocation;
         return Object.values(multiplayer.users)
             .filter((u) => !u.isTraffic && positionOf(u))
-            .filter((u) => { const text = normalize(userName(u) + " " + (u.aircraftName || "")); return words.every((w) => text.includes(w)); })
+            .filter((u) => { const text = normalize(userName(u) + " " + realAircraftName(u) + " " + (u.aircraftName || "")); return words.every((w) => text.includes(w)); })
             .map((user) => ({ user, live: isLive(user), km: geofs.utils.llaDistanceInMeters(positionOf(user), own, own) / 1000 }))
             .sort((a, b) => b.live - a.live || a.km - b.km);
     }
 
+    const row = (label, input) => el("label", { style: "display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0;cursor:pointer;" }, label, input);
+
+    function modelSelect(list, selected, emptyLabel, onChange) {
+        const select = el("select", { style: "flex:1;min-width:0;" }, el("option", { value: "", textContent: emptyLabel }),
+            ...list.map((m) => el("option", { value: m.prefix, textContent: m.name })));
+        select.value = selected ? selected.prefix : "";
+        select.addEventListener("change", () => onChange(list.find((m) => m.prefix === select.value) || null));
+        return select;
+    }
+
+    // アクセサリーごとの入力欄。変更されたら onChange(新しい数字の並び) を呼ぶ
+    function accessoryRows(model, digits, onChange) {
+        const set = (i, v) => onChange(digits.map((d, k) => (k === i ? v : d)));
+        return model.accessories.map((acc, i) => {
+            let input;
+            if (acc.choices) {
+                input = el("select", {}, el("option", { value: "0", textContent: "なし" }),
+                    ...acc.choices.map((c, k) => el("option", { value: String(k + 1), textContent: c.label })));
+                input.value = String(digits[i]);
+                input.addEventListener("change", () => set(i, Number(input.value)));
+            } else {
+                input = el("input", { type: "checkbox", checked: digits[i] === 1 });
+                input.addEventListener("change", () => set(i, input.checked ? 1 : 0));
+            }
+            return row(acc.name, input);
+        });
+    }
+
     const MAX_RESULTS = 20;
 
-    function buildChaseUI(row) {
+    function buildChaseUI() {
         const input = el("input", { type: "search", placeholder: "コールサインか機体名で検索", style: "width:100%;box-sizing:border-box;padding:6px 8px;font-size:14px;" });
         const list = el("div", { style: "max-height:240px;overflow-y:auto;margin:6px 0;" });
         const status = el("div", { style: "font-size:12px;line-height:1.5;margin:6px 0;" });
@@ -681,13 +775,33 @@
         const controls = el("div", {}, row("相手の動きに合わせてカメラも動かす", moveWith), near, stop);
         let message = "";
 
+        // 選んだプレイヤーの見た目を変える欄
+        const editor = el("div", { style: "display:none;margin:8px 0;padding:4px 10px;border:1px solid rgba(0,0,0,.2);border-radius:4px;" });
+        let editing = null;   // 見た目を変えているプレイヤーのID
+
+        function renderEditor() {
+            const user = editing !== null && multiplayer.users[editing];
+            editor.style.display = user ? "" : "none";
+            editor.textContent = "";
+            if (!user) { editing = null; return; }
+            const look = looks.get(editing);
+            const apply = (next) => { setLook(user, next); renderEditor(); render(); };
+            editor.append(
+                el("div", { textContent: userName(user) + " の見た目(自分の画面だけで変わります)", style: "font-size:13px;margin-top:6px;overflow-wrap:anywhere;" }),
+                row("モデル", modelSelect(models, look && look.model, "元のまま", (m) => apply(m ? { model: m, digits: m.accessories.map(() => 0) } : null))),
+                ...(look ? accessoryRows(look.model, look.digits, (digits) => apply({ model: look.model, digits })) : []));
+        }
+
         const rows = new Map();   // 更新中のクリックが外れないよう、行の要素は使い回す
         function rowOf(id) {
             if (!rows.has(id)) {
-                const button = el("button", { type: "button", style: "display:flex;justify-content:space-between;gap:8px;width:100%;padding:6px 8px;border:0;border-bottom:1px solid rgba(0,0,0,.12);text-align:left;font-size:13px;color:inherit;" },
-                    el("span", { style: "min-width:0;overflow-wrap:anywhere;" }), el("span", { style: "white-space:nowrap;" }));
+                const name = el("span", { style: "min-width:0;overflow-wrap:anywhere;" }), distance = el("span", { style: "white-space:nowrap;" });
+                const button = el("button", { type: "button", style: "display:flex;flex:1;min-width:0;justify-content:space-between;gap:8px;padding:6px 8px;border:0;background:transparent;text-align:left;font-size:13px;color:inherit;" }, name, distance);
+                const look = el("button", { type: "button", textContent: "モデル変更", title: "この人の見た目を変える", style: "flex:none;margin:4px 0;padding:2px 6px;border:1px solid rgba(0,0,0,.3);border-radius:3px;background:transparent;font-size:11px;color:inherit;cursor:pointer;" });
+                const element = el("div", { style: "display:flex;align-items:center;gap:4px;padding-right:4px;border-bottom:1px solid rgba(0,0,0,.12);" }, button, look);
                 button.addEventListener("click", () => { const u = multiplayer.users[id]; if (u && isLive(u)) startChase(u); });
-                rows.set(id, button);
+                look.addEventListener("click", () => { editing = editing === id ? null : id; renderEditor(); render(); });
+                rows.set(id, { element, name, distance, button, look });
             }
             return rows.get(id);
         }
@@ -696,16 +810,19 @@
             const found = searchPlayers(input.value);
             const shown = found.slice(0, MAX_RESULTS);
             const buttons = shown.map(({ user, live, km }) => {
-                const id = String(user.id), button = rowOf(id);
-                button.children[0].textContent = userName(user) + " / " + (user.aircraftName || "不明");
-                button.children[1].textContent = km < 10 ? km.toFixed(1) + "km" : Math.round(km) + "km";
-                button.disabled = !live;
-                button.title = live ? "この人を追尾する" : "遠すぎて追尾できません";
-                button.style.opacity = live ? "1" : "0.45";
-                button.style.cursor = live ? "pointer" : "default";
-                button.style.background = id === chase.id ? "rgba(255,193,7,.45)" : "transparent";
-                return button;
+                const id = String(user.id), r = rowOf(id), look = looks.get(id);
+                r.name.textContent = userName(user) + " / " + realAircraftName(user) + (look ? " → " + look.model.name : "");
+                r.distance.textContent = km < 10 ? km.toFixed(1) + "km" : Math.round(km) + "km";
+                r.button.disabled = !live;
+                r.button.title = live ? "この人を追尾する" : "遠すぎて追尾できません";
+                r.button.style.cursor = live ? "pointer" : "default";
+                r.look.style.display = live || look ? "" : "none";
+                r.look.style.fontWeight = editing === id ? "bold" : "normal";
+                r.element.style.opacity = live ? "1" : "0.45";
+                r.element.style.background = id === chase.id ? "rgba(255,193,7,.45)" : "transparent";
+                return r.element;
             });
+            if (editing !== null && !multiplayer.users[editing]) renderEditor();
             if (buttons.length !== list.children.length || buttons.some((b, i) => list.children[i] !== b)) list.replaceChildren(...buttons);
             for (const id of rows.keys()) if (!multiplayer.users[id]) rows.delete(id);
 
@@ -726,7 +843,7 @@
         chase.onChange = (text) => { message = text; render(); };
         setInterval(() => { if (list.offsetParent) render(); }, 1000);   // パネルを開いている間だけ更新
         render();
-        return el("div", {}, input, list, status, controls);
+        return el("div", {}, input, list, status, editor, controls);
     }
 
     /* ------------------------------------------------------------------ *
@@ -758,9 +875,7 @@
         panel.addEventListener("keyup", stop);
         (document.querySelector(".geofs-ui-left") || document.body).appendChild(panel);
 
-        const row = (label, input) => el("label", { style: "display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0;cursor:pointer;" }, label, input);
-
-        panel.append(heading("プレイヤーを追尾"), buildChaseUI(row));
+        panel.append(heading("プレイヤーを追尾"), buildChaseUI());
 
         function render() {
             const baseId = currentBaseId();
@@ -780,28 +895,11 @@
             const change = (fn) => { fn(); save(); render(); if (previewOn) showPreview(); };
             const store = () => (settings[baseId] = settings[baseId] || { prefix: "", acc: {} });
 
-            const select = el("select", { style: "flex:1;min-width:0;" }, el("option", { value: "", textContent: "変更しない" }),
-                ...list.map((x) => el("option", { value: x.prefix, textContent: x.name })));
-            select.value = m ? m.prefix : "";
-            select.addEventListener("change", () => change(() => { store().prefix = select.value; }));
-            body.append(row("モデル", select));
+            body.append(row("モデル", modelSelect(list, m, "変更しない", (x) => change(() => { store().prefix = x ? x.prefix : ""; }))));
             if (!m) return;
 
             const digits = digitsOf(baseId, m);
-            const setDigit = (i, v) => change(() => { digits[i] = v; store().acc[m.prefix] = digits; });
-            m.accessories.forEach((acc, i) => {
-                let input;
-                if (acc.choices) {
-                    input = el("select", {}, el("option", { value: "0", textContent: "なし" }),
-                        ...acc.choices.map((c, k) => el("option", { value: String(k + 1), textContent: c.label })));
-                    input.value = String(digits[i]);
-                    input.addEventListener("change", () => setDigit(i, Number(input.value)));
-                } else {
-                    input = el("input", { type: "checkbox", checked: digits[i] === 1 });
-                    input.addEventListener("change", () => setDigit(i, input.checked ? 1 : 0));
-                }
-                body.append(row(acc.name, input));
-            });
+            body.append(...accessoryRows(m, digits, (next) => change(() => { store().acc[m.prefix] = next; })));
 
             const previewButton = el("button", {
                 className: "mdl-button mdl-js-button mdl-button--raised", type: "button",
